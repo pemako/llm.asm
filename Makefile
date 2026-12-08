@@ -1,54 +1,97 @@
-NASM    := nasm
-
-# This project links raw ELF64 output with GNU binutils (ld, objcopy). On Linux
-# the system `ld`/`objcopy` already are GNU binutils. On macOS, /usr/bin/ld is
-# Apple's linker (Mach-O only, rejects --gc-sections/-z noexecstack/-z
-# noseparate-code) and objcopy doesn't exist at all, so auto-detect a GNU cross
-# toolchain there instead (`brew install x86_64-elf-binutils`).
-# NOTE: LD/OBJCOPY have built-in "default" values inside GNU Make itself (ld,
-# objcopy), so `?=` is a no-op here -- Make already considers them "set". Use
-# plain `:=`; a command-line `make LD=... OBJCOPY=...` still overrides this
-# unconditionally regardless of `:=` vs `?=`.
+# --- Cross-platform toolchain detection ---
+# Linux  : GNU binutils (ld, objcopy) supports all ELF and linker-script flags natively.
+# macOS  : Apple ld/objcopy only targets Mach-O; use LLVM (ld.lld, llvm-objcopy) or mold.
 UNAME_S := $(shell uname -s)
+
 ifeq ($(UNAME_S),Darwin)
-  ifeq (,$(shell command -v x86_64-elf-ld 2>/dev/null))
-    $(warning macOS detected but x86_64-elf-ld not found. Run: brew install x86_64-elf-binutils (falling back to system ld, which cannot link ELF64))
-    LD := ld
-  else
-    LD := x86_64-elf-ld
-  endif
-  ifeq (,$(shell command -v x86_64-elf-objcopy 2>/dev/null))
-    OBJCOPY := objcopy
-  else
-    OBJCOPY := x86_64-elf-objcopy
-  endif
+  LLVM_BIN := $(firstword \
+    $(wildcard /opt/homebrew/opt/llvm/bin) \
+    $(wildcard /usr/local/opt/llvm/bin) \
+    $(wildcard /opt/local/libexec/llvm-devel/bin) \
+    $(wildcard /opt/local/libexec/llvm-21/bin) \
+    $(wildcard /opt/local/libexec/llvm-19/bin) \
+    $(wildcard /opt/local/libexec/llvm-18/bin) \
+    $(wildcard /opt/local/libexec/llvm-17/bin) \
+    $(patsubst %/,%,$(dir $(shell command -v ld.lld 2>/dev/null))) \
+  )
+  OS_LD   := $(if $(LLVM_BIN),$(LLVM_BIN)/ld.lld,ld.lld)
+  OBJCOPY := $(if $(LLVM_BIN),$(LLVM_BIN)/llvm-objcopy,llvm-objcopy)
+  LD      := $(if $(shell command -v mold 2>/dev/null),mold,$(OS_LD))
 else
   LD      := ld
   OBJCOPY := objcopy
+  OS_LD   := ld
 endif
+
+NASM := nasm
 
 LDFLAGS := --gc-sections -s -z noexecstack -z noseparate-code
 BUILD   := build
 
+# MODEL_ARCH selects the bare-metal kernel: qwen3 (default, .asmbin v1/v2, Qwen3-0.6B) or
+# qwen35 (-DQWEN35=1, .asmbin v3, Qwen3.5-2B: DeltaNet + gated attention). `make os-qwen35` builds the latter.
+MODEL_ARCH ?= qwen3
+ifeq ($(MODEL_ARCH),qwen35)
+OS_SUFFIX := -qwen35
+MODEL     ?= models/qwen35-2b-q8_0-v3.asmbin
+# the ~2 GB module needs a 4G guest
+RAM       ?= 4G
+endif
+
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
+AVX1    ?= 0
+# SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
+# SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
+# FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
+#   make BUILD=build-sse2 SSE2=1 os
+SSE2    ?= 0
+ifeq ($(SSE2),1)
+FAST_Q8 := 1
+MATMUL_SRC := matmul_sse2
+ifeq ($(AVX1),1)
+$(error SSE2=1 and AVX1=1 are different baselines; pick one)
+endif
+else
+MATMUL_SRC := matmul
+endif
+# the qwen35 kernel's DeltaNet and attention paths are AVX2/FMA only
+ifeq ($(MODEL_ARCH),qwen35)
+ifneq ($(filter 1,$(SSE2) $(AVX1)),)
+$(error MODEL_ARCH=qwen35 needs AVX2: build it without SSE2=1 or AVX1=1)
+endif
+endif
 MODEL   ?= models/qwen3-0.6b-q8_0.asmbin
 DATA    ?= data/tinyshakespeare.txt
 SMP     ?= 16
 RAM     ?= 2G
 CMDLINE ?=
+CHAT_SESSIONS ?= 1
+# TLOG=1: bare-metal kernel with the token log and /tlog (tlog= tlog_wrap= boot options). Built in its
+# own directory; without it the kernel has none of its code.
+TLOG ?= 0
 
-# Stamp file tracks FAST_Q8 compile-time toggle so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.fast_q8_$(FAST_Q8)
+ifneq ($(words $(CHAT_SESSIONS)),1)
+$(error CHAT_SESSIONS must be one integer from 1 to 4)
+endif
+ifeq ($(filter 1 2 3 4,$(CHAT_SESSIONS)),)
+$(error CHAT_SESSIONS must be an integer from 1 to 4)
+endif
+
+# Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)
+CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
+TEST_Q4 := $(BUILD)/test_q4
+TEST_Q8R := $(BUILD)/test_q8r
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -56,6 +99,7 @@ P1_SHARED_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/threads.o \
 	$(BUILD)/tokenizer.o \
+	$(BUILD)/pretok.o \
 	$(BUILD)/transformer.o
 
 P1_OBJS := $(P1_SHARED_OBJS) $(BUILD)/main.o
@@ -66,25 +110,52 @@ TEST_OBJS := \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_math.o
 
+TEST_Q4_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_q4.o
+
+TEST_Q8R_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_q8r.o
+
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
-OS_BUILD   := $(BUILD)/os
+ifeq ($(TLOG),1)
+OS_SUFFIX := $(OS_SUFFIX)-tlog
+endif
+OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
-OS_ELF     := $(BUILD)/asm-llm-os.elf
-OS_ISO     := $(BUILD)/asm-llm-os.iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
+OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+ifeq ($(MODEL_ARCH),qwen35)
+OS_AFLAGS  += -DQWEN35=1
+endif
 OS_LDFLAGS := -m elf_x86_64 -T $(P2_DIR)/linker.ld --gc-sections -s -z max-page-size=0x1000 -z noexecstack
 
 OS_OBJS := \
 	$(OS_BUILD)/boot.o \
 	$(OS_BUILD)/drivers.o \
+	$(OS_BUILD)/fbcon.o \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
+	$(OS_BUILD)/cpupm.o \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
 	$(OS_BUILD)/tokenizer.o \
-	$(OS_BUILD)/transformer.o
+	$(OS_BUILD)/transformer.o \
+	$(OS_BUILD)/ctxshift.o \
+	$(OS_BUILD)/usb2ps2.o \
+	$(OS_BUILD)/xhci.o \
+	$(OS_BUILD)/xhci_drivers_hid.o
+ifeq ($(TLOG),1)
+OS_OBJS += $(OS_BUILD)/tlog.o $(OS_BUILD)/tlogcmd.o
+endif
 
 # --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (32 KB ELF) ---
 P3_DIR       := 03-minigpt-train
@@ -101,7 +172,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean
+.PHONY: all inference test-math test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check clean
 
 all: inference $(TEST) os train
 
@@ -114,13 +185,18 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 $(FAST_Q8_STAMP): | $(BUILD)
-	rm -f $(BUILD)/.fast_q8_* && touch $@
+	rm -f $(BUILD)/.cfg_* $(BUILD)/.fast_q8_* && touch $@
 
-$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
+$(CHAT_SESSIONS_STAMP): | $(BUILD)
+	rm -f $(BUILD)/.chat_sessions_* && touch $@
+
+$(BUILD)/%.o: $(SHARED_DIR)/%.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
 
-$(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc | $(BUILD)
+$(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
+
+$(BUILD)/pretok.o: $(SHARED_DIR)/unicode.inc
 
 $(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
@@ -130,6 +206,30 @@ $(TARGET): $(P1_OBJS)
 
 $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
+
+$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q4-avx-guard
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_Q4): $(TEST_Q4_OBJS) | q4-avx-guard
+	$(LD) $(LDFLAGS) $(TEST_Q4_OBJS) -o $@
+
+.PHONY: q4-avx-guard
+q4-avx-guard:
+	@test "$(AVX1)" != 1 -a "$(SSE2)" != 1 || { echo "test-q4 has no AVX1/SSE2 build (Q4 kernels need AVX2+FMA+F16C)" >&2; exit 2; }
+
+test-q4: $(TEST_Q4)
+	python3 scripts/test_q4.py --bin $(TEST_Q4)
+
+# Batched Q8_0 matmul vs the 1-token kernel at 15/16/17 rows x tokens
+# (q8r_vnni_range's tile edges on AVX-512 VNNI CPUs, AVX2 elsewhere)
+$(BUILD)/test_q8r.o: $(P1_DIR)/test_q8r.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q4-avx-guard
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_Q8R): $(TEST_Q8R_OBJS) | q4-avx-guard
+	$(LD) $(LDFLAGS) $(TEST_Q8R_OBJS) -o $@
+
+test-q8r: $(TEST_Q8R)
+	python3 scripts/test_q8r.py --bin $(TEST_Q8R)
 
 check: $(TARGET)
 	ls -la $(TARGET)
@@ -141,28 +241,50 @@ check: $(TARGET)
 $(OS_BUILD):
 	mkdir -p $(OS_BUILD)
 
-$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/%.o: $(P2_DIR)/%.asm $(P2_DIR)/os_constants.inc $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm | $(OS_BUILD)
+$(OS_BUILD)/fbcon.o: $(P2_DIR)/font8x8.inc
+
+$(OS_BUILD)/boot.o $(OS_BUILD)/kernel.o: $(P2_DIR)/uefi_handoff.inc
+
+# both are assembled with MAX_CHAT_SESSIONS: tlogcmd.o picks the current session's ring with it
+$(OS_BUILD)/kernel.o $(OS_BUILD)/tlogcmd.o: $(CHAT_SESSIONS_STAMP)
+
+$(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/matmul.o: $(SHARED_DIR)/matmul.asm $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
-$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+$(OS_BUILD)/ctxshift.o: $(SHARED_DIR)/ctxshift.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/tlog.o: $(SHARED_DIR)/tlog/tlog.asm | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/tlogcmd.o: $(P2_DIR)/tlog/tlogcmd.asm $(P2_DIR)/os_constants.inc | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(foreach m,usb2ps2 xhci xhci_drivers_hid,$(OS_BUILD)/$(m).o): $(OS_BUILD)/%.o: $(SHARED_DIR)/usb/%.asm $(SHARED_DIR)/usb/xhci.inc | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) -I$(SHARED_DIR)/usb/ $< -o $@
+
+$(OS_BUILD)/transformer.o: $(SHARED_DIR)/transformer.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_ELF64): $(OS_OBJS) $(P2_DIR)/linker.ld
-	$(LD) $(OS_LDFLAGS) $(OS_OBJS) -o $@
+	$(OS_LD) $(OS_LDFLAGS) $(OS_OBJS) -o $@
 
 $(OS_ELF): $(OS_ELF64)
 	$(OBJCOPY) -O elf32-i386 $< $@
 
 os: $(OS_ELF)
+
+os-qwen35:
+	$(MAKE) os MODEL_ARCH=qwen35
 
 os-check: $(OS_ELF)
 	ls -la $(OS_ELF)
@@ -174,6 +296,30 @@ os-check: $(OS_ELF)
 
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
+
+# Scan built binaries for instructions outside the selected baseline.
+#   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile
+#   SSE2=1: the Phase 2 kernel against the x86-64 SSE2 profile
+# need-isa comes first, so a run without AVX1=1 / SSE2=1 stops before it rebuilds anything
+ifeq ($(SSE2),1)
+isa-check: need-isa $(OS_ELF)
+	python3 scripts/check_isa.py --profile sse2 $(OS_ELF)
+else
+isa-check: need-isa $(TARGET) $(OS_ELF)
+	python3 scripts/check_isa.py --profile avx1 $(TARGET) $(OS_ELF)
+endif
+
+.PHONY: need-isa
+need-isa:
+	@test "$(AVX1)" = 1 -o "$(SSE2)" = 1 || { echo "isa-check needs AVX1=1 or SSE2=1 (it scans the AVX1 / SSE2 binaries)" >&2; exit 2; }
+
+# One ISO with a GRUB menu: MODEL on the default kernel (Qwen3) and MODEL2 on the qwen35 kernel
+# (Qwen3.5-2B); needs a 4G+ VM
+MODEL2  ?= models/qwen35-2b-q8_0-v3.asmbin
+os-iso-dual:
+	$(MAKE) os
+	$(MAKE) os-qwen35
+	KERNEL2=$(BUILD)/asm-llm-os-qwen35.elf MODEL2="$(MODEL2)" bash scripts/mkiso.sh $(BUILD)/asm-llm-os.elf "$(MODEL)" $(BUILD)/asm-llm-os-dual.iso '$(CMDLINE)'
 
 os-run: $(OS_ELF)
 	qemu-system-x86_64 -enable-kvm -cpu host -m $(RAM) -smp $(SMP) \
@@ -192,6 +338,12 @@ $(TRAIN_TARGET): $(TRAIN_OBJS)
 
 train: $(TRAIN_TARGET)
 
+# Phase 3 has its own AVX2 + FMA kernels; an AVX1 math.o would make a mixed, untested trainer
+$(TRAIN_TARGET): | avx1-guard
+.PHONY: avx1-guard
+avx1-guard:
+	@test "$(AVX1)" != 1 || { echo "Phase 3 (train) has no AVX1 build; build it without AVX1=1" >&2; exit 2; }
+
 train-check: $(TRAIN_TARGET)
 	ls -la $(TRAIN_TARGET)
 	file $(TRAIN_TARGET)
@@ -200,6 +352,27 @@ train-check: $(TRAIN_TARGET)
 	wc -l $(P3_DIR)/*.asm $(P3_DIR)/*.inc
 
 check-all: check os-check train-check
+
+# Compact Qwen3-8B shape/stride/untied-head contract; no large weights needed.
+qwen3-8b-check:
+	python3 scripts/test_qwen3_8b_geometry.py
+
+# Exporter on fabricated checkpoints (no real weights): single file vs shards,
+# tied lm_head.weight, untied lm_head (offset 112), engine loads the result.
+export-check: $(TARGET) qwen3-8b-check
+	python3 scripts/test_export.py --work $(BUILD)/export-test --engine $(TARGET)
+	python3 scripts/test_verify_export_qwen35.py --work $(BUILD)/verify-qwen35-test
+
+# --pretok against the reference tokenizer (Hugging Face `tokenizers`; skipped
+# without it) and the default against plain BPE, on a fabricated model.
+pretok-check: $(TARGET)
+	python3 scripts/test_pretok.py $(TARGET)
+
+# Prompts of more than 8192 bytes (MAX_PROMPT_TOKENS) against a BPE in Python
+# on the model's merge table, with and without --pretok; prompts of more than
+# 8192 tokens refused. On a fabricated model.
+long-prompt-check: $(TARGET)
+	python3 scripts/test_long_prompt.py $(TARGET)
 
 clean:
 	rm -rf $(BUILD)
